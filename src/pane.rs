@@ -1746,6 +1746,16 @@ impl PaneRuntime {
         self.sender.try_send(bytes)
     }
 
+    /// Feed pre-captured screen content into the terminal emulator.
+    /// Used during session restore to show previous terminal output.
+    pub fn feed_screen_content(&self, content: &str) {
+        // Feed the content as if it came from the PTY, so Ghostty processes it.
+        // We write it directly to the terminal backend (not via the PTY).
+        let dummy_tx = self.sender.clone();
+        self.terminal
+            .process_pty_bytes(crate::layout::PaneId::from_raw(0), content.as_bytes(), &dummy_tx);
+    }
+
     pub async fn send_paste(&self, text: String) -> Result<(), mpsc::error::SendError<Bytes>> {
         let bracketed = self
             .input_state()

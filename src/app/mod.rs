@@ -353,7 +353,35 @@ impl App {
             self.input_rx = Some(crate::raw_input::spawn_input_reader());
         }
         self.query_host_terminal_theme();
+        self.run_loop(terminal).await
+    }
 
+    /// Set a custom input receiver (used in daemon mode where input comes
+    /// from the client socket rather than stdin).
+    pub fn set_input_rx(&mut self, rx: mpsc::Receiver<crate::raw_input::RawInputEvent>) {
+        self.input_rx = Some(rx);
+    }
+
+    /// Run in daemon (headless) mode.
+    /// Input comes from the daemon server's client connection, not stdin.
+    /// Rendering goes to the connected client's socket, not stdout.
+    pub async fn run_daemon(
+        &mut self,
+        _daemon_server: &crate::daemon::DaemonServer,
+        terminal: &mut ratatui::Terminal<crate::daemon::DaemonBackend>,
+    ) -> io::Result<()> {
+        // In daemon mode, input comes from the daemon server (client socket),
+        // not from stdin.  The DaemonServer feeds events into the input_tx
+        // channel that was set as input_rx during construction.
+        // No query_host_terminal_theme in daemon mode (no real terminal).
+
+        self.run_loop(terminal).await
+    }
+
+    async fn run_loop<B: ratatui::backend::Backend<Error = io::Error>>(
+        &mut self,
+        terminal: &mut ratatui::Terminal<B>,
+    ) -> io::Result<()> {
         let mut needs_render = true;
 
         while !self.state.should_quit {
@@ -399,7 +427,7 @@ impl App {
 
             if needs_render && self.can_render_now(now) {
                 self.render_dirty.swap(false, Ordering::AcqRel);
-                terminal.draw(|frame| {
+                terminal.draw(|frame: &mut ratatui::Frame<'_>| {
                     crate::ui::compute_view(&mut self.state, frame.area());
                     crate::ui::render(&self.state, frame);
                 })?;

@@ -68,7 +68,7 @@ fn drain_buffer(buffer: &mut Vec<u8>, tx: &mpsc::Sender<RawInputEvent>) {
     }
 }
 
-fn flush_incomplete_buffer(buffer: &mut Vec<u8>, tx: &mpsc::Sender<RawInputEvent>) {
+pub fn flush_incomplete_buffer(buffer: &mut Vec<u8>, tx: &mpsc::Sender<RawInputEvent>) {
     if buffer.is_empty() {
         return;
     }
@@ -148,7 +148,7 @@ fn poll_read_ready(fd: i32, timeout_ms: i32) -> Option<bool> {
     }
 }
 
-fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
+pub fn extract_one_event(buffer: &[u8]) -> Option<(RawInputEvent, usize)> {
     if buffer.is_empty() {
         return None;
     }

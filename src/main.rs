@@ -21,7 +21,9 @@ const NESTED_HERDR_MESSAGES: [&str; 6] = [
 mod api;
 mod app;
 mod cli;
+mod client;
 mod config;
+mod daemon;
 mod detect;
 mod events;
 mod ghostty;
@@ -198,6 +200,8 @@ fn main() -> io::Result<()> {
         println!();
         println!("Usage: herdr [options]");
         println!("       herdr update");
+        println!("       herdr daemon              Start as background daemon");
+        println!("       herdr attach              Attach to running daemon");
         println!("       herdr workspace <subcommand> ...");
         println!("       herdr tab <subcommand> ...");
         println!("       herdr pane <subcommand> ...");
@@ -206,6 +210,8 @@ fn main() -> io::Result<()> {
         println!();
         println!("Commands:");
         println!("  update              Download and install the latest version");
+        println!("  daemon              Start herdr as a background daemon (survives SSH disconnect)");
+        println!("  attach              Attach to a running daemon");
         println!("  workspace           workspace helpers over the socket api");
         println!("  tab                 tab helpers over the socket api");
         println!("  pane                pane control helpers over the socket api");
@@ -214,6 +220,7 @@ fn main() -> io::Result<()> {
         println!();
         println!("Options:");
         println!("  --no-session        Don't restore or save sessions");
+        println!("  --daemon            Start as daemon automatically");
         println!("  --default-config    Print default configuration and exit");
         println!("  --version, -V       Print version and exit");
         println!("  --show-changelog    Preview the current version's release notes");
@@ -239,6 +246,24 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
 
+    // Handle daemon/attach subcommands before TUI setup
+    if args.get(1).map(|s| s.as_str()) == Some("attach") {
+        return client::attach();
+    }
+
+    if args.get(1).map(|s| s.as_str()) == Some("daemon") {
+        init_logging();
+        return run_daemon_mode(&args);
+    }
+
+    // If --daemon flag is set, start daemon and attach
+    if args.iter().any(|a| a == "--daemon") {
+        if daemon::daemon_is_running() {
+            return client::attach();
+        }
+        return start_daemon_and_attach(&args);
+    }
+
     // Reject unknown flags
     let known_flags = [
         "--no-session",
@@ -246,6 +271,7 @@ fn main() -> io::Result<()> {
         "-V",
         "--default-config",
         "--show-changelog",
+        "--daemon",
         "--help",
         "-h",
     ];
@@ -256,7 +282,8 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
         if !arg.starts_with('-')
-            && !["update", "workspace", "pane", "wait", "integration"].contains(&arg.as_str())
+            && !["update", "workspace", "pane", "wait", "integration", "tab", "daemon", "attach"]
+                .contains(&arg.as_str())
         {
             eprintln!("unknown command: {arg}");
             eprintln!("run 'herdr --help' for usage");
@@ -395,6 +422,113 @@ fn main() -> io::Result<()> {
 
     info!("herdr exiting");
     result
+}
+
+/// Start herdr as a daemon process (called via `herdr daemon`).
+fn run_daemon_mode(args: &[String]) -> io::Result<()> {
+    use std::sync::{Arc, Mutex};
+
+    info!("herdr daemon starting, pid={}", std::process::id());
+
+    let loaded_config = config::Config::load();
+    let config = &loaded_config.config;
+    let no_session = args.iter().any(|a| a == "--no-session");
+
+    let (api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
+    let event_hub = api::EventHub::default();
+    let _api_server = match api::start_server(api_tx, event_hub.clone()) {
+        Ok(server) => server,
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            eprintln!("error: herdr is already running");
+            std::process::exit(1);
+        }
+        Err(err) => return Err(err),
+    };
+
+    // Set up daemon-specific state
+    let terminal_size = Arc::new(Mutex::new((80u16, 24u16)));
+    let shared_writer = daemon::SharedWriter::new();
+
+    // Input channel: daemon server writes to this, App reads from it
+    let (input_tx, input_rx) =
+        tokio::sync::mpsc::channel::<crate::raw_input::RawInputEvent>(256);
+
+    // Render notification shared between daemon server and app
+    let render_notify = Arc::new(tokio::sync::Notify::new());
+    let render_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let daemon_server = daemon::DaemonServer::start(
+        shared_writer.clone(),
+        terminal_size.clone(),
+        input_tx,
+        render_notify.clone(),
+        render_dirty.clone(),
+    )?;
+
+    daemon::write_pid_file()?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to create tokio runtime");
+
+    let result = rt.block_on(async {
+        let backend =
+            daemon::DaemonBackend::new(shared_writer.clone(), terminal_size.clone());
+        let mut terminal = ratatui::Terminal::new(backend)?;
+
+        let config_diagnostic = if loaded_config.diagnostics.is_empty() {
+            None
+        } else {
+            Some(loaded_config.diagnostics[0].clone())
+        };
+
+        let startup_release_notes =
+            crate::release_notes::load_pending_for_current_version();
+
+        let mut app = app::App::new(
+            config,
+            no_session,
+            config_diagnostic,
+            startup_release_notes,
+            api_rx,
+            event_hub,
+        );
+
+        // Set the input channel so the daemon server's client input
+        // reaches the app event loop.
+        app.set_input_rx(input_rx);
+
+        app.run_daemon(&daemon_server, &mut terminal).await
+    });
+
+    rt.shutdown_timeout(std::time::Duration::from_millis(100));
+    daemon::cleanup_daemon_files();
+    info!("herdr daemon exiting");
+    result
+}
+
+/// Fork a daemon process and then attach to it.
+fn start_daemon_and_attach(args: &[String]) -> io::Result<()> {
+    match daemon::daemonize()? {
+        true => {
+            // We are the daemon child process
+            init_logging();
+            run_daemon_mode(args)
+        }
+        false => {
+            // We are the parent — wait briefly for daemon to start, then attach
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            for _attempt in 0..10 {
+                if daemon::daemon_is_running() {
+                    return client::attach();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            eprintln!("error: daemon failed to start");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(test)]

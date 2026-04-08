@@ -79,6 +79,10 @@ pub struct TabSnapshot {
 #[derive(Serialize, Deserialize)]
 pub struct PaneSnapshot {
     pub cwd: PathBuf,
+    /// Saved terminal screen content for restore-after-restart.
+    /// Contains the recent visible text from the pane's terminal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_content: Option<String>,
 }
 
 /// Serializable BSP tree.
@@ -241,7 +245,15 @@ fn capture_tab(tab: &crate::workspace::Tab) -> TabSnapshot {
         let cwd = tab
             .cwd_for_pane(*id)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| "/".into()));
-        panes.insert(id.raw(), PaneSnapshot { cwd });
+        // Capture recent terminal output for restart recovery
+        let screen_content = tab.runtimes.get(id).map(|rt| rt.recent_text(200));
+        panes.insert(
+            id.raw(),
+            PaneSnapshot {
+                cwd,
+                screen_content,
+            },
+        );
     }
     TabSnapshot {
         custom_name: tab.custom_name.clone(),
@@ -396,6 +408,15 @@ fn restore_tab(
             render_dirty.clone(),
         ) {
             Ok(runtime) => {
+                // Replay saved screen content into the new terminal
+                let screen_content = old_id
+                    .and_then(|old| snap.panes.get(old))
+                    .and_then(|p| p.screen_content.as_deref());
+                if let Some(content) = screen_content {
+                    if !content.is_empty() {
+                        runtime.feed_screen_content(content);
+                    }
+                }
                 panes.insert(*id, PaneState::new());
                 pane_cwds.insert(*id, cwd.clone());
                 runtimes.insert(*id, runtime);
@@ -627,12 +648,14 @@ mod tests {
             0,
             PaneSnapshot {
                 cwd: PathBuf::from("/home/can/Projects/herdr"),
+                screen_content: None,
             },
         );
         panes.insert(
             1,
             PaneSnapshot {
                 cwd: PathBuf::from("/home/can/Projects/website"),
+                screen_content: None,
             },
         );
 
